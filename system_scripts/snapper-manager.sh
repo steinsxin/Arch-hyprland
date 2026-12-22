@@ -1,426 +1,288 @@
 #!/bin/bash
+# Snapper 快照管理工具。快照由用户手动创建、删除和清理。
+# 打开菜单不会创建或删除快照。
 
-# ============================================
-# Snapper 快照管理脚本 - 交互式菜单版本
-# 功能: 创建、删除、列出快照
-# ============================================
-
-# 颜色定义
+set -o pipefail
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 PURPLE='\033[0;35m'
-NC='\033[0m' # No Color
+NC='\033[0m'
+SNAPPER_CONFIG="${SNAPPER_CONFIG:-system}"
+MAX_SELECTION=1000
 
-# 配置
-SNAPPER_CONFIG="system"  # 改为你的配置名称
-AUTO_SNAPSHOT_KEEP=3
-AUTO_SNAPSHOT_CLEANUP="timeline"
-AUTO_CLEANUP_ON_START=true
+snap() { snapper -c "$SNAPPER_CONFIG" "$@"; }
+message() { printf '%b%s%b\n' "$CYAN" "$*" "$NC"; }
+success_message() { printf '%b✓ %s%b\n' "$GREEN" "$*" "$NC"; }
+error_message() { printf '%b✗ %s%b\n' "$RED" "$*" "$NC"; }
+prompt() { printf '%b%s%b' "$YELLOW" "$*" "$NC"; }
+section_title() { printf '\n%b[%s]%b\n\n' "$BLUE" "$*" "$NC"; }
+pause_menu() { printf '\n'; read -r -p "$(prompt '按 Enter 键返回菜单...')" _ || :; }
 
-# 检查 snapper 配置
 check_config() {
-    if ! sudo snapper -c "$SNAPPER_CONFIG" list &> /dev/null; then
-        echo -e "${YELLOW}⚠ Snapper 配置 '$SNAPPER_CONFIG' 不存在${NC}"
-        read -p "是否创建默认配置？(y/n): " -n 1 -r
-        echo
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            sudo snapper -c "$SNAPPER_CONFIG" create-config /
-            echo -e "${GREEN}✓ 配置创建成功${NC}"
-        else
-            echo -e "${RED}请先创建 snapper 配置${NC}"
-            exit 1
-        fi
+    if ! snap list >/dev/null; then
+        error_message "无法读取 Snapper 配置 '$SNAPPER_CONFIG'；请检查权限、挂载和 Snapper 服务。" >&2
+        message '不会自动 create-config，以免破坏现有 /.snapshots 结构。' >&2
+        return 1
     fi
 }
 
-# 显示菜单
 show_menu() {
-    clear
-    echo -e "${PURPLE}╔════════════════════════════════════════╗${NC}"
-    echo -e "${PURPLE}║     ${CYAN}Snapper 快照管理工具${PURPLE}               ║${NC}"
-    echo -e "${PURPLE}╠════════════════════════════════════════╣${NC}"
-    echo -e "${PURPLE}║${NC}                                        ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}  ${GREEN}1${NC}) 列出所有快照                       ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}  ${GREEN}2${NC}) 创建新快照                         ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}  ${GREEN}3${NC}) 删除快照                           ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}  ${GREEN}4${NC}) 清理自动快照（保留最新 3 个）      ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}  ${GREEN}5${NC}) 更新 GRUB 菜单                     ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}  ${GREEN}0${NC}) 退出                               ${PURPLE}║${NC}"
-    echo -e "${PURPLE}║${NC}                                        ${PURPLE}║${NC}"
-    echo -e "${PURPLE}╚════════════════════════════════════════╝${NC}"
-    echo ""
-    echo -ne "${YELLOW}请选择操作 [0-5]: ${NC}"
+    if [[ -t 1 ]]; then clear; fi
+    printf '%b╔════════════════════════════════════════╗%b\n' "$PURPLE" "$NC"
+    printf '%b║          %bSnapper 快照管理工具%b          ║%b\n' "$PURPLE" "$CYAN" "$PURPLE" "$NC"
+    printf '%b╠════════════════════════════════════════╣%b\n' "$PURPLE" "$NC"
+    printf '%b║                                        ║%b\n' "$PURPLE" "$NC"
+    menu_item 1 '列出所有快照' 23
+    menu_item 2 '创建新快照' 25
+    menu_item 3 '删除快照' 27
+    menu_item 4 '清理自动快照' 23
+    menu_item 5 '更新 GRUB 菜单' 21
+    menu_item 0 '退出' 31
+    printf '%b║                                        ║%b\n' "$PURPLE" "$NC"
+    printf '%b╚════════════════════════════════════════╝%b\n\n' "$PURPLE" "$NC"
 }
 
-# 列出快照
+menu_item() {
+    # 按终端显示宽度补齐：中文占两列，边框内部固定为 40 列。
+    printf '%b║%b  %b%s%b) %s%*s%b║%b\n' \
+        "$PURPLE" "$NC" "$GREEN" "$1" "$NC" "$2" "$3" '' "$PURPLE" "$NC"
+}
+
 list_snapshots() {
-    echo -e "\n${BLUE}═══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${CYAN}                    Snapper 快照列表${NC}"
-    echo -e "${BLUE}═══════════════════════════════════════════════════════════════${NC}"
-    
-    printf "${YELLOW}%-6s %-12s %-10s %-24s %s${NC}\n" "编号" "类型" "清理策略" "创建时间" "描述"
-    echo "--------------------------------------------------------------------------------"
-    
-    sudo snapper -c "$SNAPPER_CONFIG" --csvout --separator $'\t' --no-headers list --columns number,type,cleanup,date,description |
-    while IFS=$'\t' read -r num type cleanup date_str desc; do
-        # 根据类型设置颜色
-        case "$type" in
-            "single") color="$GREEN" ;;
-            "pre") color="$CYAN" ;;
-            "post") color="$BLUE" ;;
-            *) color="$NC" ;;
-        esac
-
-        if [ -z "$cleanup" ]; then
-            cleanup="manual"
-        fi
-        
-        printf "${color}%-6s %-12s %-10s %-24s %s${NC}\n" "$num" "$type" "$cleanup" "$date_str" "$desc"
-    done
-    
-    # 显示统计
-    total=$(sudo snapper -c "$SNAPPER_CONFIG" --csvout --no-headers list | wc -l)
-    echo "-----------------------------------------------------------------------"
-    echo -e "${GREEN}总计: ${total} 个快照${NC}"
-    
-    echo ""
-    read -p "按 Enter 键返回菜单..."
+    local csv
+    csv=$(snap --csvout --no-headers list --columns number,type,cleanup,date,description) || return 1
+    printf '\n%b═══════════════════════════════════════════════════════════════%b\n' "$BLUE" "$NC"
+    printf '%b                    Snapper 快照列表%b\n' "$CYAN" "$NC"
+    printf '%b═══════════════════════════════════════════════════════════════%b\n' "$BLUE" "$NC"
+    printf '%s\n' "$csv" | python3 -c '
+import csv, re, sys, unicodedata
+colors = {"single": "\033[0;32m", "pre": "\033[0;36m", "post": "\033[0;34m"}
+reset, yellow, green = "\033[0m", "\033[1;33m", "\033[0;32m"
+def cell(value, width):
+    value = " ".join(value.split())
+    value = "".join(c for c in value if not unicodedata.category(c).startswith("C"))
+    size = sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in value)
+    return value + " " * max(0, width - size)
+try:
+    rows = list(csv.reader(sys.stdin, strict=True))
+    if not rows or any(len(row) != 5 or not re.fullmatch(r"[0-9]+[-+*]?", row[0].strip()) for row in rows):
+        raise ValueError("快照列表格式异常")
+    widths = (8, 12, 12, 26)
+    def line(values):
+        return " ".join(cell(value, width) for value, width in zip(values, widths)) + " " + cell(values[4], 0)
+    print(yellow + line(("编号", "类型", "清理策略", "创建时间", "描述")) + reset)
+    print("─" * 96)
+    for num, kind, cleanup, date, desc in rows:
+        print(colors.get(kind, reset) + line((num, kind, cleanup or "manual", date, desc)) + reset)
+    print("─" * 96)
+    total = sum(int(re.sub(r"[-+*]$", "", row[0])) != 0 for row in rows)
+    print(green + f"总计: {total} 个快照（不含当前系统）" + reset)
+except (ValueError, csv.Error) as error:
+    print(f"读取快照列表失败：{error}", file=sys.stderr)
+    sys.exit(1)
+'
 }
 
-# 创建快照
 create_snapshot() {
-    echo -e "\n${BLUE}[创建新快照]${NC}"
-    
-    read -p "请输入快照描述 (可选，直接回车使用默认): " description
-    
-    if [ -z "$description" ]; then
-        description="手动备份 $(date '+%Y-%m-%d %H:%M:%S')"
+    local description snapshot_id
+    section_title '创建新快照'
+    read -r -p "$(prompt '请输入快照描述（可选，直接回车使用默认）: ')" description || return 1
+    description=${description:-"手动备份 $(date '+%Y-%m-%d %H:%M:%S')"}
+    printf '\n%b正在创建快照...%b\n' "$YELLOW" "$NC"
+    printf '描述: %b%s%b\n' "$GREEN" "$description" "$NC"
+    if ! snapshot_id=$(snap create --type single --print-number \
+        --cleanup-algorithm '' --description "$description"); then
+        error_message '创建失败。' >&2
+        return 1
     fi
-    
-    echo -e "\n${YELLOW}正在创建快照...${NC}"
-    echo -e "描述: ${GREEN}$description${NC}"
-    
-    if sudo snapper -c "$SNAPPER_CONFIG" create --description "$description"; then
-        # 获取刚创建的快照编号
-        snapshot_id=$(sudo snapper -c "$SNAPPER_CONFIG" list | tail -1 | awk '{print $1}')
-        echo -e "\n${GREEN}✓ 快照创建成功！${NC}"
-        echo -e "快照编号: ${YELLOW}#$snapshot_id${NC}"
-    else
-        echo -e "\n${RED}✗ 快照创建失败！${NC}"
+    if [[ ! $snapshot_id =~ ^[1-9][0-9]*$ ]]; then
+        error_message 'Snapper 返回了异常编号；请检查快照列表，不要猜测最新编号。' >&2
+        return 1
     fi
-    
-    echo ""
-    read -p "按 Enter 键返回菜单..."
+    printf '\n'
+    success_message '快照创建成功！'
+    printf '快照编号: %b#%s%b\n' "$YELLOW" "$snapshot_id" "$NC"
+    message '可选择菜单 5 同步快照启动菜单。'
 }
 
-# 解析快照编号输入，支持空格、逗号和范围
-parse_snapshot_selection() {
-    local input="$1"
-    local normalized_input token start end snapshot_id
-    local -A seen_ids=()
+# CSV 会引用包含逗号的 userdata；Bash IFS 还会吞掉空 cleanup，因此用 CSV 解析器。
+# 只限制当前/默认快照，不用清理策略或旧保护标签阻止用户明确删除。
+# 输出：编号、是否当前/默认快照。读取或解析失败时拒绝删除。
+snapshot_metadata() {
+    local csv
+    csv=$(snap --csvout --no-headers list --columns number,cleanup,userdata) || return 1
+    printf '%s\n' "$csv" | python3 -c '
+import csv, re, sys
+try:
+    rows = []
+    seen = set()
+    for row in csv.reader(sys.stdin, strict=True):
+        if len(row) != 3:
+            raise ValueError("快照 CSV 列数异常")
+        match = re.fullmatch(r"([0-9]+)([-+*]?)", row[0].strip())
+        if not match:
+            raise ValueError("快照编号异常")
+        num = int(match[1])
+        if num in seen:
+            raise ValueError("快照编号重复")
+        seen.add(num)
+        reserved = num == 0 or bool(match[2])
+        rows.append(f"{num}\t{int(reserved)}")
+    if not rows:
+        raise ValueError("快照列表为空")
+    print("\n".join(rows))
+except (ValueError, csv.Error) as error:
+    print(f"拒绝删除：{error}", file=sys.stderr)
+    sys.exit(1)
+'
+}
 
+normalize_id() {
+    [[ $1 =~ ^[0-9]{1,10}$ ]] || return 1
+    NORMALIZED_ID=$((10#$1))
+    (( NORMALIZED_ID > 0 && NORMALIZED_ID <= 4294967295 ))
+}
+
+# 限制 ID 长度、范围长度和总量；10# 确保 008 不会作为八进制解释。
+parse_snapshot_selection() {
+    local normalized=${1//,/ } token start end id
+    local -a tokens=()
+    local -A seen=()
     PARSED_SNAPSHOT_IDS=()
     INVALID_SNAPSHOT_TOKENS=()
-
-    normalized_input=$(echo "$input" | tr ',' ' ')
-
-    for token in $normalized_input; do
-        if [[ $token =~ ^[0-9]+-[0-9]+$ ]]; then
-            start=${token%-*}
-            end=${token#*-}
-
-            if (( start > end )); then
-                INVALID_SNAPSHOT_TOKENS+=("$token")
-                continue
+    read -r -a tokens <<< "$normalized"
+    for token in "${tokens[@]}"; do
+        if [[ $token =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            local first=${BASH_REMATCH[1]} last=${BASH_REMATCH[2]}
+            if ! normalize_id "$first"; then
+                INVALID_SNAPSHOT_TOKENS+=("$token"); continue
             fi
-
-            for ((snapshot_id = start; snapshot_id <= end; snapshot_id++)); do
-                if [[ -z ${seen_ids[$snapshot_id]} ]]; then
-                    PARSED_SNAPSHOT_IDS+=("$snapshot_id")
-                    seen_ids[$snapshot_id]=1
+            start=$NORMALIZED_ID
+            if ! normalize_id "$last"; then
+                INVALID_SNAPSHOT_TOKENS+=("$token"); continue
+            fi
+            end=$NORMALIZED_ID
+        elif normalize_id "$token"; then
+            start=$NORMALIZED_ID
+            end=$NORMALIZED_ID
+        else
+            INVALID_SNAPSHOT_TOKENS+=("$token"); continue
+        fi
+        if (( start > end || end - start + 1 > MAX_SELECTION )); then
+            INVALID_SNAPSHOT_TOKENS+=("$token"); continue
+        fi
+        for ((id = start; id <= end; id++)); do
+            if [[ ! ${seen[$id]+present} ]]; then
+                if (( ${#PARSED_SNAPSHOT_IDS[@]} >= MAX_SELECTION )); then
+                    INVALID_SNAPSHOT_TOKENS+=("超出 $MAX_SELECTION 个编号限制")
+                    return 1
                 fi
-            done
-        elif [[ $token =~ ^[0-9]+$ ]]; then
-            if [[ -z ${seen_ids[$token]} ]]; then
-                PARSED_SNAPSHOT_IDS+=("$token")
-                seen_ids[$token]=1
+                PARSED_SNAPSHOT_IDS+=("$id")
+                seen[$id]=1
             fi
-        else
-            INVALID_SNAPSHOT_TOKENS+=("$token")
-        fi
-    done
-}
-
-# 收集自动快照（timeline）信息
-collect_auto_snapshots() {
-    local snapshot_data num type cleanup date_str desc
-
-    AUTO_SNAPSHOT_IDS=()
-    AUTO_SNAPSHOT_DATES=()
-    AUTO_SNAPSHOT_DESCRIPTIONS=()
-
-    snapshot_data=$(sudo snapper -c "$SNAPPER_CONFIG" --csvout --separator $'\t' --no-headers list --columns number,type,cleanup,date,description | sort -t $'\t' -k1,1n)
-
-    while IFS=$'\t' read -r num type cleanup date_str desc; do
-        [ -n "$num" ] || continue
-
-        if [ "$type" = "single" ] && [ "$cleanup" = "$AUTO_SNAPSHOT_CLEANUP" ]; then
-            AUTO_SNAPSHOT_IDS+=("$num")
-            AUTO_SNAPSHOT_DATES+=("$date_str")
-            AUTO_SNAPSHOT_DESCRIPTIONS+=("$desc")
-        fi
-    done <<< "$snapshot_data"
-}
-
-# 清理自动快照，仅保留最新 N 个 timeline 快照
-cleanup_auto_snapshots() {
-    local mode="${1:-interactive}"
-    local total_auto delete_count i
-    local delete_ids=()
-
-    collect_auto_snapshots
-    total_auto=${#AUTO_SNAPSHOT_IDS[@]}
-
-    if [ "$mode" = "interactive" ]; then
-        echo -e "\n${BLUE}[清理自动快照]${NC}"
-        echo -e "${CYAN}当前仅会清理 cleanup=${AUTO_SNAPSHOT_CLEANUP} 的 single 快照${NC}"
-    fi
-
-    if (( total_auto <= AUTO_SNAPSHOT_KEEP )); then
-        echo -e "${GREEN}当前自动快照共 ${total_auto} 个，无需清理${NC}"
-
-        if [ "$mode" = "interactive" ]; then
-            echo ""
-            read -p "按 Enter 键返回菜单..."
-        fi
-
-        return
-    fi
-
-    delete_count=$(( total_auto - AUTO_SNAPSHOT_KEEP ))
-
-    for ((i = 0; i < delete_count; i++)); do
-        delete_ids+=("${AUTO_SNAPSHOT_IDS[$i]}")
-    done
-
-    if [ "$mode" = "interactive" ]; then
-        echo -e "\n${YELLOW}检测到 ${total_auto} 个自动快照，将删除较旧的 ${delete_count} 个，仅保留最新 ${AUTO_SNAPSHOT_KEEP} 个:${NC}"
-        printf "${YELLOW}%-6s %-24s %s${NC}\n" "编号" "创建时间" "描述"
-        echo "-----------------------------------------------------------------------"
-
-        for ((i = 0; i < delete_count; i++)); do
-            printf "${CYAN}%-6s %-24s %s${NC}\n" "${AUTO_SNAPSHOT_IDS[$i]}" "${AUTO_SNAPSHOT_DATES[$i]}" "${AUTO_SNAPSHOT_DESCRIPTIONS[$i]}"
         done
+    done
+    (( ${#INVALID_SNAPSHOT_TOKENS[@]} == 0 && ${#PARSED_SNAPSHOT_IDS[@]} > 0 ))
+}
 
-        echo ""
-        read -p "确认删除这些自动快照？(y/n): " -n 1 -r
-        echo
-
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            echo -e "\n${YELLOW}已取消清理${NC}"
-            echo ""
-            read -p "按 Enter 键返回菜单..."
-            return
-        fi
-    else
-        echo -e "${YELLOW}检测到 ${total_auto} 个自动快照，正在仅保留最新 ${AUTO_SNAPSHOT_KEEP} 个...${NC}"
-    fi
-
-    if sudo snapper -c "$SNAPPER_CONFIG" delete "${delete_ids[@]}"; then
-        echo -e "${GREEN}✓ 已删除 ${delete_count} 个自动快照: ${delete_ids[*]}${NC}"
-    else
-        echo -e "${RED}✗ 自动快照清理失败${NC}"
-    fi
-
-    if [ "$mode" = "interactive" ]; then
-        echo ""
-        read -p "按 Enter 键返回菜单..."
+read_selection() {
+    local selection
+    read -r -p "$(prompt '快照编号（支持 12 15 18-25 或 12,15,18-25）: ')" selection || return 1
+    if ! parse_snapshot_selection "$selection"; then
+        error_message "编号无效：${INVALID_SNAPSHOT_TOKENS[*]:-未输入编号}。未执行修改。" >&2
+        return 1
     fi
 }
 
-# 删除快照
+validate_deletion() {
+    local metadata id reserved chosen
+    local -A allowed=()
+    metadata=$(snapshot_metadata) || return 1
+    while IFS=$'\t' read -r id reserved; do
+        if [[ $reserved == 0 ]]; then allowed[$id]=1; fi
+    done <<< "$metadata"
+    for chosen in "$@"; do
+        if [[ ! ${allowed[$chosen]+present} ]]; then
+            error_message "拒绝删除 #$chosen：不存在，或是当前/默认快照。" >&2
+            return 1
+        fi
+    done
+}
+
 delete_snapshot() {
-    echo -e "\n${BLUE}[删除快照]${NC}"
-    
-    # 先显示快照列表
-    echo -e "\n${CYAN}当前快照列表:${NC}"
-    sudo snapper -c "$SNAPPER_CONFIG" list --columns number,date,description | tail -n +2 | head -20
-    
-    echo ""
-    read -p "请输入要删除的快照编号（支持 12 15 18-25 或 12,15,18-25）: " snapshot_input
-
-    if [ -z "$snapshot_input" ]; then
-        echo -e "${RED}错误: 未输入编号${NC}"
-        read -p "按 Enter 键返回..."
-        return
-    fi
-
-    parse_snapshot_selection "$snapshot_input"
-
-    if [ ${#INVALID_SNAPSHOT_TOKENS[@]} -gt 0 ]; then
-        echo -e "${RED}错误: 以下输入格式无效: ${INVALID_SNAPSHOT_TOKENS[*]}${NC}"
-        read -p "按 Enter 键返回..."
-        return
-    fi
-
-    if [ ${#PARSED_SNAPSHOT_IDS[@]} -eq 0 ]; then
-        echo -e "${RED}错误: 未解析出有效编号${NC}"
-        read -p "按 Enter 键返回..."
-        return
-    fi
-
-    snapshot_data=$(sudo snapper -c "$SNAPPER_CONFIG" --csvout --separator $'\t' --no-headers list --columns number,type,date,description)
-    valid_snapshot_ids=()
-    missing_snapshot_ids=()
-
-    for snapshot_id in "${PARSED_SNAPSHOT_IDS[@]}"; do
-        if [ "$snapshot_id" = "0" ]; then
-            missing_snapshot_ids+=("$snapshot_id")
-            continue
-        fi
-
-        snapshot_info=$(echo "$snapshot_data" | awk -F'\t' -v target="$snapshot_id" '$1 == target {print; exit}')
-
-        if [ -n "$snapshot_info" ]; then
-            valid_snapshot_ids+=("$snapshot_id")
-        else
-            missing_snapshot_ids+=("$snapshot_id")
-        fi
-    done
-
-    if [ ${#missing_snapshot_ids[@]} -gt 0 ]; then
-        echo -e "${YELLOW}以下快照不存在或不可删除，已跳过: ${missing_snapshot_ids[*]}${NC}"
-    fi
-
-    if [ ${#valid_snapshot_ids[@]} -eq 0 ]; then
-        echo -e "${RED}错误: 没有可删除的快照${NC}"
-        read -p "按 Enter 键返回..."
-        return
-    fi
-
-    echo -e "\n${YELLOW}即将删除以下 ${#valid_snapshot_ids[@]} 个快照:${NC}"
-    printf "${YELLOW}%-6s %-12s %-28s %s${NC}\n" "编号" "类型" "创建时间" "描述"
-    echo "-----------------------------------------------------------------------"
-
-    for snapshot_id in "${valid_snapshot_ids[@]}"; do
-        snapshot_info=$(echo "$snapshot_data" | awk -F'\t' -v target="$snapshot_id" '$1 == target {print; exit}')
-        IFS=$'\t' read -r num type date_str description <<< "$snapshot_info"
-
-        case "$type" in
-            "single") color="$GREEN" ;;
-            "pre") color="$CYAN" ;;
-            "post") color="$BLUE" ;;
-            *) color="$NC" ;;
-        esac
-
-        printf "${color}%-6s %-12s %-28s %s${NC}\n" "$num" "$type" "$date_str" "$description"
-    done
-    
-    echo ""
-    read -p "确认删除这些快照？(y/n): " -n 1 -r
-    echo
-    
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        if sudo snapper -c "$SNAPPER_CONFIG" delete "${valid_snapshot_ids[@]}"; then
-            echo -e "\n${GREEN}✓ 已删除 ${#valid_snapshot_ids[@]} 个快照: ${valid_snapshot_ids[*]}${NC}"
-        else
-            echo -e "\n${RED}✗ 删除失败！${NC}"
-        fi
-    else
-        echo -e "\n${YELLOW}已取消删除${NC}"
-    fi
-    
-    echo ""
-    read -p "按 Enter 键返回菜单..."
+    local reply
+    section_title '删除快照'
+    list_snapshots || return 1
+    read_selection || return 1
+    validate_deletion "${PARSED_SNAPSHOT_IDS[@]}" || return 1
+    message "将删除：${PARSED_SNAPSHOT_IDS[*]}"
+    read -r -p "$(prompt '确认删除这些快照？(y/n): ')" reply || return 1
+    [[ $reply =~ ^[Yy]$ ]] || { message '已取消删除。'; return 0; }
+    # 确认期间当前/默认快照可能变化，重新检查。
+    validate_deletion "${PARSED_SNAPSHOT_IDS[@]}" || return 1
+    snap delete --sync "${PARSED_SNAPSHOT_IDS[@]}" || return 1
+    success_message "已删除 ${#PARSED_SNAPSHOT_IDS[@]} 个快照: ${PARSED_SNAPSHOT_IDS[*]}"
+    message '请选择菜单 5 更新快照启动菜单。'
 }
 
-# 更新 GRUB 菜单
+cleanup_auto_snapshots() {
+    local reply
+    section_title '清理自动快照'
+    message '按 Snapper 的自动快照保留策略清理。'
+    snap get-config || return 1
+    message '将按上方配置执行 timeline 和 number 清理。'
+    read -r -p "$(prompt '确认清理自动快照？(y/n): ')" reply || return 1
+    [[ $reply =~ ^[Yy]$ ]] || { message '已取消清理。'; return 0; }
+    snap cleanup timeline || return 1
+    snap cleanup number || return 1
+    success_message '已按保留策略清理。'
+}
+
 update_grub_menu() {
-    echo -e "\n${BLUE}[更新 GRUB 菜单]${NC}"
-    echo -e "${YELLOW}正在重新生成 GRUB 配置，这样 snapper 快照启动项才能同步到引导菜单。${NC}"
-
-    if command -v update-grub &> /dev/null; then
-        grub_command="sudo update-grub"
-    elif command -v grub-mkconfig &> /dev/null; then
-        grub_cfg="/boot/grub/grub.cfg"
-
-        if [ -d /boot/grub2 ]; then
-            grub_cfg="/boot/grub2/grub.cfg"
-        fi
-
-        grub_command="sudo grub-mkconfig -o $grub_cfg"
-    else
-        echo -e "\n${RED}错误: 未找到 update-grub 或 grub-mkconfig${NC}"
-        echo -e "请先安装并配置 GRUB / grub-btrfs。"
-        echo ""
-        read -p "按 Enter 键返回菜单..."
-        return
+    local cfg=/boot/grub/grub.cfg candidate
+    section_title '更新 GRUB 菜单'
+    printf '%b正在更新快照启动菜单...%b\n' "$YELLOW" "$NC"
+    if [[ -d /boot/grub2 ]]; then cfg=/boot/grub2/grub.cfg; fi
+    command -v grub-mkconfig >/dev/null && command -v grub-script-check >/dev/null || {
+        error_message '缺少 grub-mkconfig / grub-script-check。' >&2; return 1;
+    }
+    candidate=$(mktemp "${cfg}.manager.XXXXXX") || return 1
+    if ! grub-mkconfig -o "$candidate" || ! grub-script-check "$candidate"; then
+        rm -f -- "$candidate"
+        error_message '菜单生成或语法检查失败，未替换主 grub.cfg。' >&2
+        return 1
     fi
-
-    echo -e "执行命令: ${CYAN}$grub_command${NC}"
-    echo ""
-
-    if eval "$grub_command"; then
-        echo -e "\n${GREEN}✓ GRUB 菜单已更新${NC}"
-    else
-        echo -e "\n${RED}✗ GRUB 菜单更新失败${NC}"
-    fi
-
-    echo ""
-    read -p "按 Enter 键返回菜单..."
+    chmod 600 "$candidate" && mv -f -- "$candidate" "$cfg" && sync -f "${cfg%/*}" || return 1
+    success_message 'GRUB 菜单已更新。'
+    message '仍需实际启动验证。'
 }
 
-# 主函数
 main() {
-    # 检查依赖
-    if ! command -v snapper &> /dev/null; then
-        echo -e "${RED}错误: 未安装 snapper${NC}"
-        echo -e "请运行: ${YELLOW}sudo pacman -S snapper${NC}"
-        exit 1
+    local dependency choice
+    for dependency in snapper python3; do
+        command -v "$dependency" >/dev/null || { error_message "缺少依赖：$dependency" >&2; return 1; }
+    done
+    if (( EUID != 0 )); then
+        exec sudo -- env "SNAPPER_CONFIG=$SNAPPER_CONFIG" bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
     fi
-    
-    # 检查配置
-    check_config
-
-    if [ "$AUTO_CLEANUP_ON_START" = true ]; then
-        cleanup_auto_snapshots auto
-    fi
-    
-    # 主循环
+    check_config || return 1
     while true; do
         show_menu
-        read choice
-        
-        case $choice in
-            1)
-                list_snapshots
-                ;;
-            2)
-                create_snapshot
-                ;;
-            3)
-                delete_snapshot
-                ;;
-            4)
-                cleanup_auto_snapshots
-                ;;
-            5)
-                update_grub_menu
-                ;;
-            0)
-                echo -e "\n${GREEN}再见！${NC}"
-                exit 0
-                ;;
-            *)
-                echo -e "\n${RED}无效选项，请重新选择${NC}"
-                sleep 1
-                ;;
+        read -r -p "$(prompt '请选择操作 [0-5]: ')" choice || break
+        case "$choice" in
+            1) list_snapshots ;;
+            2) create_snapshot ;;
+            3) delete_snapshot ;;
+            4) cleanup_auto_snapshots ;;
+            5) update_grub_menu ;;
+            0) printf '\n'; success_message '再见！'; return 0 ;;
+            *) error_message '无效选项，请重新选择。' ;;
         esac
+        pause_menu
     done
 }
 
-# 运行主函数
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
